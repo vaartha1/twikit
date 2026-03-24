@@ -14,6 +14,12 @@ from .utils import float_to_hex, is_odd, base64_encode, handle_x_migration
 
 ON_DEMAND_FILE_REGEX = re.compile(
     r"""['|\"]{1}ondemand\.s['|\"]{1}:\s*['|\"]{1}([\w]*)['|\"]{1}""", flags=(re.VERBOSE | re.MULTILINE))
+# Fallback: Twitter now uses a two-step chunk mapping where a numeric
+# chunk ID maps to 'ondemand.s' and a separate object maps chunk IDs to
+# file hashes.  These regexes extract the chunk ID and then resolve it
+# to the corresponding hash.
+ON_DEMAND_CHUNK_ID_REGEX = re.compile(
+    r"""(\d+):\s*['|\"]{1}ondemand\.s['|\"]{1}""", flags=(re.VERBOSE | re.MULTILINE))
 INDICES_REGEX = re.compile(
     r"""(\(\w{1}\[(\d{1,2})\],\s*16\))+""", flags=(re.VERBOSE | re.MULTILINE))
 
@@ -42,9 +48,11 @@ class ClientTransaction:
         key_byte_indices = []
         response = self.validate_response(
             home_page_response) or self.home_page_response
-        on_demand_file = ON_DEMAND_FILE_REGEX.search(str(response))
-        if on_demand_file:
-            on_demand_file_url = f"https://abs.twimg.com/responsive-web/client-web/ondemand.s.{on_demand_file.group(1)}a.js"
+        response_str = str(response)
+
+        on_demand_file_url = self._resolve_on_demand_url(response_str)
+
+        if on_demand_file_url:
             on_demand_file_response = await session.request(method="GET", url=on_demand_file_url, headers=headers)
             key_byte_indices_match = INDICES_REGEX.finditer(
                 str(on_demand_file_response.text))
@@ -54,6 +62,44 @@ class ClientTransaction:
             raise Exception("Couldn't get KEY_BYTE indices")
         key_byte_indices = list(map(int, key_byte_indices))
         return key_byte_indices[0], key_byte_indices[1:]
+
+    @staticmethod
+    def _resolve_on_demand_url(response_str: str):
+        """Resolve the URL of the ``ondemand.s`` JavaScript bundle.
+
+        Twitter has changed the way chunk hashes are embedded in the
+        page.  Previously the mapping was a simple key-value pair::
+
+            'ondemand.s': 'HASH'
+
+        The new format uses a numeric *chunk ID* that maps to the name
+        ``'ondemand.s'`` in one object, and the hash is stored in a
+        separate object keyed by chunk ID::
+
+            {20113: 'ondemand.s', ...}
+            {20113: '5888cd7', ...}
+
+        This method tries both approaches and returns the full URL, or
+        ``None`` if the bundle cannot be found.
+        """
+        # Method 1 (legacy): direct 'ondemand.s': 'HASH'
+        on_demand_file = ON_DEMAND_FILE_REGEX.search(response_str)
+        if on_demand_file:
+            return f"https://abs.twimg.com/responsive-web/client-web/ondemand.s.{on_demand_file.group(1)}a.js"
+
+        # Method 2 (current): two-step chunk ID → hash resolution
+        chunk_id_match = ON_DEMAND_CHUNK_ID_REGEX.search(response_str)
+        if chunk_id_match:
+            chunk_id = chunk_id_match.group(1)
+            hash_pattern = re.compile(
+                rf"""[{{,]{chunk_id}:\s*['|\"]+([a-f0-9]+)['|\"]+""",
+                flags=(re.VERBOSE | re.MULTILINE))
+            hash_match = hash_pattern.search(response_str)
+            if hash_match:
+                file_hash = hash_match.group(1)
+                return f"https://abs.twimg.com/responsive-web/client-web/ondemand.s.{file_hash}a.js"
+
+        return None
 
     def validate_response(self, response: bs4.BeautifulSoup):
         if not isinstance(response, bs4.BeautifulSoup):
