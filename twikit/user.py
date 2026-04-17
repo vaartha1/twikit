@@ -122,7 +122,7 @@ class User:
         self.statuses_count: int = legacy['statuses_count']
         self.is_translator: bool = legacy['is_translator']
         self.translator_type: str = legacy['translator_type']
-        self.withheld_in_countries: list[str] = legacy['withheld_in_countries']
+        self.withheld_in_countries: list[str] = legacy.get('withheld_in_countries', [])
         self.protected: bool = legacy.get('protected', False)
 
     @property
