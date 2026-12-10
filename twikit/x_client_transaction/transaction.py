@@ -1,3 +1,4 @@
+import asyncio
 import re
 import bs4
 import math
@@ -7,6 +8,9 @@ import base64
 import hashlib
 from typing import Union, List
 from functools import reduce
+from urllib.parse import urljoin
+
+from curl_cffi import CurlError
 from .cubic_curve import Cubic
 from .interpolate import interpolate
 from .rotation import convert_rotation_to_matrix
@@ -24,6 +28,62 @@ INDICES_REGEX = re.compile(
     r"""(\(\w{1}\[(\d{1,2})\],\s*16\))+""", flags=(re.VERBOSE | re.MULTILINE))
 
 
+# X's newer frontend discovers the signing module through hashed imports.
+# The import traversal follows the approach in vladkens/twscrape#380.
+X_WEB_ASSET_REGEX = re.compile(r"https://abs\.twimg\.com/x-web/[\w./-]+\.js")
+STATIC_IMPORT_REGEX = re.compile(r"""\b(?:from|import)\s*(["'`])([\w./-]+\.js)\1""")
+SIGNING_IMPORT_REGEX = re.compile(
+    r"""\bimport\(\s*(["'`])([\w./-]+\.js)\1\s*\)\.then\(\s*\(?(\w+)\)?\s*=>\s*\3\.default\(\)"""
+)
+MAX_IMPORTED_ASSETS = 32
+MAX_IMPORT_DEPTH = 2
+
+
+async def _get_x_web_indices(html, session, headers):
+    entry_assets = list(dict.fromkeys(X_WEB_ASSET_REGEX.findall(html)))
+    if any('/entry-client-logged-out' in url for url in entry_assets):
+        raise ValueError('X served a logged-out web app during transaction initialization')
+
+    async def fetch(url):
+        try:
+            response = await session.request(
+                method='GET', url=url, headers=headers, allow_redirects=False, timeout=10
+            )
+            if response.status_code == 200:
+                return url, response.text
+        except CurlError:
+            pass
+        return url, ''
+
+    def resolve_imports(assets, pattern):
+        urls = (
+            urljoin(url, match.group(2))
+            for url, body in assets
+            for match in pattern.finditer(body)
+        )
+        return list(dict.fromkeys(url for url in urls if X_WEB_ASSET_REGEX.fullmatch(url)))
+
+    fetched = {}
+    level = entry_assets[:MAX_IMPORTED_ASSETS]
+    for _ in range(MAX_IMPORT_DEPTH + 1):
+        if not level:
+            break
+        assets = await asyncio.gather(*(fetch(url) for url in level))
+        fetched.update(assets)
+        candidates = resolve_imports(assets, SIGNING_IMPORT_REGEX)
+        missing = [url for url in candidates if url not in fetched][:MAX_IMPORTED_ASSETS - len(fetched)]
+        fetched.update(await asyncio.gather(*(fetch(url) for url in missing)))
+        for url in candidates:
+            indices = [int(match.group(2)) for match in INDICES_REGEX.finditer(fetched.get(url, ''))]
+            if len(indices) >= 2:
+                return indices
+
+        imports = resolve_imports(assets, STATIC_IMPORT_REGEX)
+        level = [url for url in imports if url not in fetched][:MAX_IMPORTED_ASSETS - len(fetched)]
+
+    return []
+
+
 class ClientTransaction:
     ADDITIONAL_RANDOM_NUMBER = 3
     DEFAULT_KEYWORD = "obfiowerehiring"
@@ -34,15 +94,14 @@ class ClientTransaction:
         self.home_page_response = None
 
     async def init(self, session, headers):
-        home_page_response = await handle_x_migration(session, headers)
-
-        self.home_page_response = self.validate_response(home_page_response)
+        home_page_response = self.validate_response(await handle_x_migration(session, headers))
         self.DEFAULT_ROW_INDEX, self.DEFAULT_KEY_BYTES_INDICES = await self.get_indices(
-            self.home_page_response, session, headers)
-        self.key = self.get_key(response=self.home_page_response)
+            home_page_response, session, headers)
+        self.key = self.get_key(response=home_page_response)
         self.key_bytes = self.get_key_bytes(key=self.key)
         self.animation_key = self.get_animation_key(
-            key_bytes=self.key_bytes, response=self.home_page_response)
+            key_bytes=self.key_bytes, response=home_page_response)
+        self.home_page_response = home_page_response
 
     async def get_indices(self, home_page_response, session, headers):
         key_byte_indices = []
@@ -57,10 +116,11 @@ class ClientTransaction:
             key_byte_indices_match = INDICES_REGEX.finditer(
                 str(on_demand_file_response.text))
             for item in key_byte_indices_match:
-                key_byte_indices.append(item.group(2))
+                key_byte_indices.append(int(item.group(2)))
+        if not key_byte_indices:
+            key_byte_indices = await _get_x_web_indices(response_str, session, headers)
         if not key_byte_indices:
             raise Exception("Couldn't get KEY_BYTE indices")
-        key_byte_indices = list(map(int, key_byte_indices))
         return key_byte_indices[0], key_byte_indices[1:]
 
     @staticmethod
