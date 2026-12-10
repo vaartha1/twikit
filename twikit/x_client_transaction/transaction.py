@@ -183,10 +183,18 @@ class ClientTransaction:
         return response.select("[id^='loading-x-anim']")
 
     def get_2d_array(self, key_bytes: List[Union[float, int]], response, frames: bs4.ResultSet = None):
-        if not frames:
-            frames = self.get_frames(response)
-        # return list(list(frames[key[5] % 4].children)[0].children)[1].get("d")[9:].split("C")
-        return [[int(x) for x in re.sub(r"[^\d]+", " ", item).strip().split()] for item in list(list(frames[key_bytes[5] % 4].children)[0].children)[1].get("d")[9:].split("C")]
+        frames = frames or self.get_frames(response)
+        paths = [frame.select_one('g:first-child path:nth-child(2)') for frame in frames]
+        if not paths:
+            raise ValueError('X transaction animation frames were not found')
+        path = paths[key_bytes[5] % len(paths)]
+        if path is None or not path.get('d'):
+            raise ValueError('X transaction animation path was not found')
+
+        return [
+            [int(value) for value in re.sub(r"[^\d]+", " ", row).split()]
+            for row in path['d'][9:].split('C')
+        ]
 
     def solve(self, value, min_val, max_val, rounding: bool):
         result = value * (max_val-min_val) / 255 + min_val

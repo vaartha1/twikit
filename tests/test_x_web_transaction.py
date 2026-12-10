@@ -39,3 +39,21 @@ class XWebTransactionTest(unittest.IsolatedAsyncioTestCase):
                 await tx.init(AsyncMock(), {})
 
         self.assertIsNone(tx.home_page_response)
+
+
+    def test_animation_parser_ignores_text_and_stylesheet_nodes(self):
+        page = BeautifulSoup(
+            """
+            <svg id="loading-x-anim-0">
+              <g>
+                <path d="unused" />
+                <!-- X may format the animation SVG with whitespace or comments. -->
+                <path d="M00000000C1 2 3" />
+              </g>
+              <style>svg { display: none; }</style>
+            </svg>
+            """,
+            'html.parser',
+        )
+
+        self.assertEqual(ClientTransaction().get_2d_array([0] * 6, page), [[], [1, 2, 3]])
