@@ -35,7 +35,8 @@ STATIC_IMPORT_REGEX = re.compile(r"""\b(?:from|import)\s*(["'`])([\w./-]+\.js)\1
 SIGNING_IMPORT_REGEX = re.compile(
     r"""\bimport\(\s*(["'`])([\w./-]+\.js)\1\s*\)\.then\(\s*\(?(\w+)\)?\s*=>\s*\3\.default\(\)"""
 )
-MAX_IMPORTED_ASSETS = 32
+MAX_STATIC_IMPORTS = 32
+MAX_SIGNING_IMPORTS = 32
 MAX_IMPORT_DEPTH = 2
 
 
@@ -64,14 +65,17 @@ async def _get_x_web_indices(html, session, headers):
         return list(dict.fromkeys(url for url in urls if X_WEB_ASSET_REGEX.fullmatch(url)))
 
     fetched = {}
-    level = entry_assets[:MAX_IMPORTED_ASSETS]
+    level = entry_assets[:MAX_STATIC_IMPORTS]
+    static_remaining = MAX_STATIC_IMPORTS
+    signing_remaining = MAX_SIGNING_IMPORTS
     for _ in range(MAX_IMPORT_DEPTH + 1):
         if not level:
             break
         assets = await asyncio.gather(*(fetch(url) for url in level))
         fetched.update(assets)
         candidates = resolve_imports(assets, SIGNING_IMPORT_REGEX)
-        missing = [url for url in candidates if url not in fetched][:MAX_IMPORTED_ASSETS - len(fetched)]
+        missing = [url for url in candidates if url not in fetched][:signing_remaining]
+        signing_remaining -= len(missing)
         fetched.update(await asyncio.gather(*(fetch(url) for url in missing)))
         for url in candidates:
             indices = [int(match.group(2)) for match in INDICES_REGEX.finditer(fetched.get(url, ''))]
@@ -79,7 +83,8 @@ async def _get_x_web_indices(html, session, headers):
                 return indices
 
         imports = resolve_imports(assets, STATIC_IMPORT_REGEX)
-        level = [url for url in imports if url not in fetched][:MAX_IMPORTED_ASSETS - len(fetched)]
+        level = [url for url in imports if url not in fetched][:static_remaining]
+        static_remaining -= len(level)
 
     return []
 
@@ -180,7 +185,7 @@ class ClientTransaction:
     def get_frames(self, response=None):
         # loading-x-anim-0...loading-x-anim-3
         response = self.validate_response(response) or self.home_page_response
-        return response.select("[id^='loading-x-anim']")
+        return response.select("svg[id^='loading-x-anim']")
 
     def get_2d_array(self, key_bytes: List[Union[float, int]], response, frames: bs4.ResultSet = None):
         frames = frames or self.get_frames(response)
